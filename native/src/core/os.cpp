@@ -9,6 +9,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1245,9 +1246,10 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path, bool accept
   throw std::runtime_error(tmp.string() + ": MoveFileExW failed (win32 error " + std::to_string(err) + ")");
 #else
   (void)accept_existing_on_race;
-  std::error_code ec;
-  fs::rename(tmp, final_path, ec);
-  if (ec) throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());
+  if (std::rename(tmp.c_str(), final_path.c_str()) != 0) {
+    const std::error_code ec(errno, std::generic_category());
+    throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());
+  }
 #endif
 }
 

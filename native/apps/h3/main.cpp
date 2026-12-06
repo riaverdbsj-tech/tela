@@ -1,10 +1,12 @@
 #include "core/log.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
+#include "headless_preview.h"
 #include "output_name.h"
 #include "preview.h"
 #include "serve.h"
@@ -249,11 +251,27 @@ QuantizeCli parse_quantize(const std::vector<std::string>& args) {
 
 struct Engine {
   h3_engine* handle = nullptr;
-  explicit Engine(const std::vector<std::string>& options, h3_progress_fn fn = nullptr, void* ctx = nullptr) {
+  const std::string preview_dir = env::str("TELA_HEADLESS_PREVIEW_DIR");
+  std::unique_ptr<cli::HeadlessPreviewRelay> headless;
+  std::unique_ptr<cli::PreviewHud> hud;
+
+  std::unique_ptr<cli::HeadlessPreviewRelay> open_headless() const noexcept {
+    std::unique_ptr<cli::HeadlessPreviewRelay> relay;
+    cli::try_preview("open", [&] { relay = std::make_unique<cli::HeadlessPreviewRelay>(preview_dir); });
+    return relay;
+  }
+
+  Engine(const std::vector<std::string>& options, auto output_name) {
+    if (!preview_dir.empty()) headless = open_headless();
+    else if (cli::is_preview_enabled(requested_preview_mode(options), 2))
+      hud = std::make_unique<cli::PreviewHud>(output_name());
     std::vector<const char*> pairs;
     pairs.reserve(options.size());
     for (const std::string& o : options) pairs.push_back(o.c_str());
-    handle = h3_open_ex(pairs.data(), int(pairs.size()), fn, ctx);
+    if (headless)
+      handle = h3_open_ex(pairs.data(), int(pairs.size()), cli::HeadlessPreviewRelay::callback, headless.get());
+    else
+      handle = h3_open_ex(pairs.data(), int(pairs.size()), hud ? cli::PreviewHud::callback : nullptr, hud.get());
     if (!handle) throw std::runtime_error(h3_error(nullptr));
   }
   ~Engine() { h3_close(handle); }
@@ -302,10 +320,20 @@ struct RelayDetach {
   ~RelayDetach() { if (handle) h3_set_progress(handle, nullptr, nullptr); }
 };
 
-h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name,
+h3_outputs render_with_hud(Engine& engine, const h3_inputs& inputs, const std::string& name,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const cli::output_name::Spec* out_spec = nullptr,
                            const cli::output_name::Fields* preview_fields = nullptr) {
+  if (!engine.preview_dir.empty()) {
+    auto relay = std::move(engine.headless);
+    if (!relay) relay = engine.open_headless();
+    if (!relay) return engine.render(inputs);
+    h3_set_progress(engine.handle, cli::HeadlessPreviewRelay::callback, relay.get());
+    const RelayDetach detach{engine.handle};
+    const auto out = engine.render(inputs);
+    cli::try_preview("finish", [&] { relay->finish(); });
+    return out;
+  }
   if (open_guard.hud) {
     had_preview = true;
     open_guard.hud->set_output_name(name);
@@ -332,11 +360,8 @@ h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const 
 void render_request(const Cli& cli) {
   const Safetensors request(cli.request);
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
-  std::unique_ptr<cli::PreviewHud> open_hud;
-  if (cli::is_preview_enabled(requested_preview_mode(cli.options), 2))
-    open_hud = std::make_unique<cli::PreviewHud>(cli.output.filename().string());
-  const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
-  HudDetachGuard detach{engine.handle, open_hud};
+  Engine engine(cli.options, [&] { return cli.output.filename().string(); });
+  HudDetachGuard detach{engine.handle, engine.hud};
   h3_inputs inputs{};
   inputs.request = cli.request.c_str();
   bool had_preview = false;
@@ -439,13 +464,10 @@ void render_clips(const Cli& cli) {
     return m;
   });
 
-  std::unique_ptr<cli::PreviewHud> open_hud;
-  if (cli::is_preview_enabled(requested_preview_mode(cli.options), 2)) {
-    const fs::path init_preview = cli::output_name::preview(out_spec, make_fields(0, {}, cli.width, cli.height, eff_frames));
-    open_hud = std::make_unique<cli::PreviewHud>(init_preview.filename().string());
-  }
-  const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
-  HudDetachGuard detach{engine.handle, open_hud};
+  Engine engine(cli.options, [&] {
+    return cli::output_name::preview(out_spec, make_fields(0, {}, cli.width, cli.height, eff_frames)).filename().string();
+  });
+  HudDetachGuard detach{engine.handle, engine.hud};
   const RenderMeta meta = resolve_render_meta(cli.options);
 
   InitialMedia init = init_fut.get();

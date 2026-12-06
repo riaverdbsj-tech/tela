@@ -2,7 +2,7 @@
 // bilinear resize & aspect grid, half-block TrueColor ANSI encoder, Sfumato bar, and 5-line monochrome HUD).
 #include "check.h"
 #include "engine/options.h"
-// Single-file test target links h3_engine only; include preview.cpp directly to test real HUD code.
+#include "headless_preview.h"
 #include "preview.cpp"
 
 #ifndef _WIN32
@@ -11,12 +11,20 @@
 #endif
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <numeric>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -60,6 +68,144 @@ std::vector<std::string> split_lines(const std::string& text) {
     pos = nl + 1;
   }
   return lines;
+}
+
+std::string read_preview(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void test_headless_preview(int t, std::vector<int> indices) {
+  constexpr int h = 4, w = 6;
+  const int len = std::min(t, 2);
+  const fs::path dir = check::scratch("headless-" + std::to_string(t));
+  fs::remove_all(dir);
+  cli::HeadlessPreviewRelay relay(dir);
+  std::ofstream(dir / "latent.bin") << "previous";
+  h3_progress_event ev{};
+  ev.video_t = t, ev.video_h = h, ev.video_w = w;
+  ev.steps = 8, ev.blocks = 50;
+  auto send = [&](h3_stage stage) {
+    ev.stage = stage;
+    cli::HeadlessPreviewRelay::callback(&relay, &ev);
+  };
+  auto scalar = [&](const char* stage, int step, int steps, int block) {
+    const std::string prefix = std::format(R"({{"stage":"{}","step":{},"steps":{},"block":{},"blocks":50,"updated_at":)",
+                                           stage, step, steps, block);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string json;
+    do {
+      json = read_preview(dir / "scalar.json");
+      if (json.starts_with(prefix)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    require(json.starts_with(prefix) && std::regex_match(json.substr(prefix.size()), std::regex(R"([1-9][0-9]*\.[0-9]{3}\})")),
+            "headless scalar: " + json);
+  };
+  send(H3_STAGE_SAMPLE_START);
+  ev.step = 2, ev.block = 15;
+  send(H3_STAGE_BLOCK);
+  scalar("sample", 2, 8, 15);
+
+  std::vector<float> input(24 * t * h * w);
+  std::iota(input.begin(), input.end(), 0.0f);
+  ev.step = 0, ev.block = 0, ev.denoised = input.data();
+  send(H3_STAGE_STEP_X0);
+  std::fill(input.begin(), input.end(), -1.0f);
+  scalar("sample", 1, 8, 0);
+  ev.step = 1;
+  send(H3_STAGE_STEP_X0);  // Ineligible; the first sample must survive.
+  ev.steps = 0, ev.step = 0;
+  send(H3_STAGE_DONE);
+  relay.finish();
+  scalar("done", 0, 8, 0);
+  require(relay.error_count() == 0, "unexpected preview failure");
+
+  const std::string bin = read_preview(dir / "latent.bin");
+  const auto count = std::uint32_t(indices.size());
+  require(bin.size() == 40 + count * 4 + count * 24 * len * h * w * 4, "headless byte length");
+  require(bin.substr(0, 4) == "TH3P", "headless magic");
+  std::size_t pos = 4;
+  auto word = [&] {
+    std::uint32_t value = 0;
+    for (int shift = 0; shift < 32; shift += 8) value |= std::uint32_t(std::uint8_t(bin[pos++])) << shift;
+    return value;
+  };
+  for (auto expected : {1u, 1u, 8u, count, std::uint32_t(len), 24u, 4u, 6u, std::uint32_t(t)})
+    require(word() == expected, "headless header word");
+  for (int k : indices) require(word() == std::uint32_t(k), "headless window index");
+  for (int k : indices)
+    for (int c = 0; c < 24; ++c)
+      for (int dt = 0; dt < len; ++dt)
+        for (int pixel = 0; pixel < h * w; ++pixel)
+          require(std::bit_cast<float>(word()) == float(((c * t + k + dt) * h * w) + pixel),
+                  "headless latent payload");
+  require(!fs::exists(dir / "latent.bin.tmp") && !fs::exists(dir / "scalar.json.tmp"), "unpublished preview");
+  fs::remove_all(dir);
+}
+
+void test_headless_write_failure(const std::string& name) {
+  const fs::path dir = check::scratch("headless-failure-" + name);
+  fs::remove_all(dir);
+  cli::HeadlessPreviewRelay relay(dir);
+  const fs::path tmp = dir / (name + ".tmp");
+  std::ofstream(dir / name) << "previous";
+  fs::create_directory(tmp);
+  float input[24]{};
+  h3_progress_event ev{};
+  ev.video_t = ev.video_h = ev.video_w = 1;
+  ev.steps = 2, ev.denoised = input;
+  auto send = [&](h3_stage stage) {
+    ev.stage = stage;
+    cli::HeadlessPreviewRelay::callback(&relay, &ev);
+  };
+  auto wait_for = [](auto predicate, const char* message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!predicate()) {
+      require(std::chrono::steady_clock::now() < deadline, message);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  send(H3_STAGE_STEP_X0);
+  wait_for([&] { return relay.error_count() == 1; }, "missing preview write error");
+  require(read_preview(dir / name) == "previous", "failed write replaced previous snapshot");
+  fs::remove(tmp);
+  send(H3_STAGE_BLOCK);
+  wait_for([&] { return read_preview(dir / "scalar.json").starts_with(R"({"stage":"sample","step":0,)"); },
+           "writer did not process the next event");
+  ev.step = 1;
+  input[0] = 17.0f;
+  send(H3_STAGE_STEP_X0);
+  send(H3_STAGE_DONE);
+  relay.finish();
+  require(relay.error_count() == 1, "one failed write must count once");
+  require(read_preview(dir / "scalar.json").starts_with(R"({"stage":"done",)"), "missing DONE after write failure");
+  const auto bin = read_preview(dir / "latent.bin");
+  require(bin.size() == 44 + sizeof(input) && bin[8] == 2 &&
+              std::memcmp(bin.data() + 44, input, sizeof(input)) == 0, "latent slot did not recover");
+  fs::remove_all(dir);
+}
+
+void test_headless_pin_failure() {
+  const auto dir = check::scratch("headless-pin");
+  fs::remove_all(dir);
+  cli::HeadlessPreviewRelay relay(dir);
+  h3_progress_event ev{};
+  ev.stage = H3_STAGE_STEP_X0;
+  ev.video_t = ev.video_h = ev.video_w = 1;
+  ev.steps = 2, ev.is_device = 1;
+  const float unused[24]{};
+  ev.denoised = unused;
+  const auto limit = os::env_var("H3_HOST_PIN_LIMIT_MB");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  cli::HeadlessPreviewRelay::callback(&relay, &ev);
+  if (limit.empty()) os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  else os::set_env("H3_HOST_PIN_LIMIT_MB", limit.c_str());
+  relay.finish();
+  require(relay.error_count() == 1 && !fs::exists(dir / "latent.bin"), "pin rejection must skip latent");
+  require(read_preview(dir / "scalar.json").starts_with(R"({"stage":"sample","step":1,)"),
+          "pin rejection lost scalar progress");
+  fs::remove_all(dir);
 }
 
 void test_preview_option_and_tty() {
@@ -431,6 +577,13 @@ void test_full_hud_layout() {
 
 int main() {
   return check::run("engine_preview", [] {
+    test_headless_preview(37, {0, 17, 35});
+    test_headless_preview(3, {0, 1});
+    test_headless_preview(2, {0});
+    test_headless_preview(1, {0});
+    test_headless_write_failure("scalar.json");
+    test_headless_write_failure("latent.bin");
+    test_headless_pin_failure();
     test_preview_option_and_tty();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();
